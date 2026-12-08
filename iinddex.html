@@ -1,0 +1,360 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PDF 일괄 OCR (검은 글자만)</title>
+<style>
+  *{box-sizing:border-box}
+  body{font-family:'Malgun Gothic','Apple SD Gothic Neo','Noto Sans KR',sans-serif;background:#f4f1e8;margin:0;padding:24px;color:#222}
+  .wrap{max-width:760px;margin:0 auto}
+  h1{font-size:26px;margin:0 0 6px}
+  p.sub{margin:0 0 20px;color:#555}
+  .card{background:#fff;border-radius:14px;padding:20px;margin-bottom:16px;box-shadow:0 2px 8px rgba(0,0,0,.08)}
+  #drop{border:3px dashed #e0a800;border-radius:14px;padding:40px 16px;text-align:center;cursor:pointer;background:#fffbe9;font-size:18px}
+  #drop.over{background:#ffefb0}
+  #drop b{display:block;font-size:22px;margin-bottom:6px}
+  button{font-family:inherit;font-size:20px;font-weight:bold;border:0;border-radius:12px;padding:16px 24px;cursor:pointer}
+  #start{background:#e08a00;color:#fff;width:100%}
+  #start:disabled{background:#bbb}
+  #stop{background:#eee;margin-top:10px;width:100%;font-size:16px;display:none}
+  #list{font-size:15px;color:#444;max-height:160px;overflow:auto;margin-top:12px}
+  .bar{height:18px;background:#eee;border-radius:9px;overflow:hidden;margin:8px 0}
+  .bar>div{height:100%;width:0;background:#e08a00;transition:width .2s}
+  #status{font-size:16px;line-height:1.6}
+  #log{font-size:13px;color:#666;max-height:140px;overflow:auto;margin-top:8px}
+  #result a{display:block;text-align:center;background:#2a9d4a;color:#fff;text-decoration:none;font-size:19px;font-weight:bold;border-radius:12px;padding:14px;margin-top:8px}
+  small{color:#777}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>📄 PDF 일괄 OCR</h1>
+  <p class="sub">PDF를 여러 개 한꺼번에 넣으면, <b>검은색 글자만</b> 읽어서 <b>글자를 바로 긁을 수 있는 PDF</b>로 만들어 드려요.</p>
+
+  <div class="card">
+    <div id="drop"><b>여기를 눌러 PDF 선택</b>또는 파일을 여기로 끌어다 놓기 (여러 개 가능)</div>
+    <input type="file" id="file" accept=".pdf,application/pdf" multiple hidden>
+    <div id="list"></div>
+  </div>
+
+  <div class="card">
+    <label style="display:block;padding:8px 0;font-size:16px"><input type="radio" name="q" value="accurate" checked> <b>정확하게</b> <small>(추천, 조금 느려요)</small></label>
+    <label style="display:block;padding:8px 0;font-size:16px"><input type="radio" name="q" value="fast"> <b>빠르게</b> <small>(글자가 작으면 틀릴 수 있어요)</small></label>
+  </div>
+
+  <div class="card">
+    <label style="display:block;padding:8px 0;font-size:16px"><input type="checkbox" id="test"> <b>시험삼아 앞 3쪽만 하기</b> <small>(결과 확인용)</small></label>
+  </div>
+
+  <div class="card">
+    <button id="start" disabled>시작하기</button>
+    <button id="stop">중지하고 지금까지 것 받기</button>
+  </div>
+
+  <div class="card" id="progress" style="display:none">
+    <div id="status">준비 중…</div>
+    <div class="bar"><div id="b1"></div></div>
+    <div id="log"></div>
+  </div>
+
+  <div id="result"></div>
+
+  <p class="sub"><small>※ 처음 실행할 때 한글 인식 데이터를 받느라 1~2분 걸릴 수 있어요(인터넷 필요). 작업 중에는 창을 닫지 말고 켜 두세요. 파일은 내 컴퓨터 밖으로 나가지 않아요. 결과는 파일 20개마다 zip으로 나눠서 받을 수 있게 만들어져요.</small></p>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/tesseract.js/5.1.1/tesseract.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf-lib/1.17.1/pdf-lib.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+<script>
+pdfjsLib.GlobalWorkerOptions.workerSrc='https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+
+const $=id=>document.getElementById(id);
+let SCALE=3.5, DPI=252;          // 인식 해상도 (높이면 정확↑ 속도↓)
+const PART_SIZE=20;              // 파일 20개마다 zip 하나
+let files=[], stopFlag=false, running=false;
+function errText(e){
+  if(!e) return '알 수 없는 오류';
+  if(typeof e==='string') return e||'알 수 없는 오류';
+  return e.message||e.reason&&(e.reason.message||String(e.reason))||(function(){try{return JSON.stringify(e)}catch(_){return String(e)}})()||'알 수 없는 오류';
+}
+window.addEventListener('unhandledrejection',ev=>{
+  $('progress').style.display='block';
+  $('status').innerHTML='⚠️ 오류: '+errText(ev.reason||ev);
+});
+window.addEventListener('error',ev=>{
+  $('progress').style.display='block';
+  $('status').innerHTML='⚠️ 오류: '+(ev.message||'스크립트를 불러오지 못했어요(인터넷 또는 보기 환경 문제)');
+});
+window.addEventListener('load',()=>{
+  const miss=[];
+  if(typeof pdfjsLib==='undefined')miss.push('PDF 읽기');
+  if(typeof Tesseract==='undefined')miss.push('글자 인식');
+  if(typeof PDFLib==='undefined')miss.push('PDF 합치기');
+  if(typeof JSZip==='undefined')miss.push('압축');
+  if(miss.length){$('progress').style.display='block';$('status').textContent='⚠️ 필요한 부품을 못 불러왔어요: '+miss.join(', ')+' (인터넷 연결 또는 이 보기 화면의 제한 때문일 수 있어요)'}
+});
+
+const drop=$('drop'), input=$('file');
+drop.onclick=()=>input.click();
+input.onchange=()=>addFiles(input.files);
+drop.ondragover=e=>{e.preventDefault();drop.classList.add('over')};
+drop.ondragleave=()=>drop.classList.remove('over');
+drop.ondrop=e=>{e.preventDefault();drop.classList.remove('over');addFiles(e.dataTransfer.files)};
+
+function addFiles(fl){
+  for(const f of fl){
+    if(/\.pdf$/i.test(f.name) && !files.some(x=>x.name===f.name&&x.size===f.size)) files.push(f);
+  }
+  files.sort((a,b)=>a.name.localeCompare(b.name,'ko',{numeric:true}));
+  $('list').innerHTML='<b>선택한 파일 '+files.length+'개</b><br>'+files.map(f=>'· '+f.name).join('<br>');
+  $('start').disabled=files.length===0;
+}
+
+function log(t){const l=$('log');l.innerHTML+=t+'<br>';l.scrollTop=l.scrollHeight}
+function fmt(sec){sec=Math.round(sec);const m=Math.floor(sec/60),s=sec%60;return m+'분 '+s+'초'}
+
+// 검은색 글자만 남기기: 어둡고 + 색이 없는(무채색) 픽셀만 유지, 나머지는 흰색
+function keepBlackOnly(canvas){
+  // 진한 무채색 글자 "중심부"를 찾고, 그 주변 2픽셀까지만 남겨요.
+  // → 가는 획도 끊기지 않고, 색깔 글자/연한 회색 출처표시는 지워져요.
+  const w=canvas.width,h=canvas.height,n=w*h;
+  const ctx=canvas.getContext('2d');
+  const img=ctx.getImageData(0,0,w,h);
+  const d=img.data;
+  const lum=new Uint8Array(n), col=new Uint8Array(n), core=new Uint8Array(n);
+  for(let p=0,i=0;p<n;p++,i+=4){
+    const r=d[i],g=d[i+1],b=d[i+2];
+    const mx=Math.max(r,g,b), mn=Math.min(r,g,b);
+    const l=(0.299*r+0.587*g+0.114*b)|0;
+    lum[p]=l;
+    col[p]=(mx-mn>40)?1:0;
+    core[p]=(!col[p] && l<125)?1:0;
+  }
+  const R=2, tmp=new Uint8Array(n), mask=new Uint8Array(n);
+  for(let y=0;y<h;y++){
+    const o=y*w; let cnt=0;
+    for(let x=0;x<Math.min(R,w);x++) cnt+=core[o+x];
+    for(let x=0;x<w;x++){
+      if(x+R<w) cnt+=core[o+x+R];
+      if(x-R-1>=0) cnt-=core[o+x-R-1];
+      tmp[o+x]=cnt>0?1:0;
+    }
+  }
+  for(let x=0;x<w;x++){
+    let cnt=0;
+    for(let y=0;y<Math.min(R,h);y++) cnt+=tmp[y*w+x];
+    for(let y=0;y<h;y++){
+      if(y+R<h) cnt+=tmp[(y+R)*w+x];
+      if(y-R-1>=0) cnt-=tmp[(y-R-1)*w+x];
+      mask[y*w+x]=cnt>0?1:0;
+    }
+  }
+  for(let p=0,i=0;p<n;p++,i+=4){
+    let v=255;
+    if(mask[p] && !col[p]){ v=lum[p]*255/215; if(v>255)v=255; }
+    d[i]=d[i+1]=d[i+2]=v; d[i+3]=255;
+  }
+  ctx.putImageData(img,0,0);
+}
+
+
+// ===== 띄어쓰기 보정: 인식된 글자 위치로 "진짜 띄어쓰기"만 다시 넣어 글자층(보이지 않는 글자)을 새로 만들어요 =====
+const SPACE_GAP=0.3;   // 글자 높이의 30%보다 많이 벌어져야 띄어쓰기로 봐요
+let layerOK=null;      // null=아직 검사 전, true=사용, false=사용 안 함(기본 방식)
+
+function hex16(s){let o='';for(let i=0;i<s.length;i++)o+=s.charCodeAt(i).toString(16).padStart(4,'0');return o}
+
+function getLines(data){
+  const lines=[];
+  if(data.blocks){ for(const b of data.blocks) for(const p of (b.paragraphs||[])) for(const l of (p.lines||[])) lines.push(l); }
+  else if(data.lines){ lines.push(...data.lines); }
+  return lines;
+}
+
+function groupLine(line){
+  const ws=(line.words||[]).filter(w=>w.text&&w.text.trim()&&w.bbox);
+  ws.sort((a,b)=>a.bbox.x0-b.bbox.x0);
+  if(!ws.length) return [];
+  const hs=ws.map(w=>w.bbox.y1-w.bbox.y0).sort((a,b)=>a-b);
+  const h=hs[Math.floor(hs.length/2)]||1;
+  const groups=[]; let cur=null;
+  for(const w of ws){
+    const t=w.text.replace(/[\u0000-\u001f\s]+/g,'');
+    if(!t) continue;
+    if(cur && (w.bbox.x0-cur.x1)<=SPACE_GAP*h){ cur.text+=t; cur.x1=Math.max(cur.x1,w.bbox.x1); }
+    else{ cur={text:t,x0:w.bbox.x0,x1:w.bbox.x1}; groups.push(cur); }
+  }
+  return groups;
+}
+
+async function rebuildTextLayer(pageBytes,data,dim){
+  const doc=await PDFLib.PDFDocument.load(pageBytes);
+  const page=doc.getPage(0);
+  const pw=page.getWidth(), ph=page.getHeight();
+  const kx=pw/dim.w, ky=ph/dim.h;
+  const ctx=doc.context;
+  let c=page.node.Contents();
+  if(c instanceof PDFLib.PDFArray) c=ctx.lookup(c.get(0));
+  const raw=PDFLib.decodePDFRawStream(c).decode();
+  let txt=''; for(let i=0;i<raw.length;i++) txt+=String.fromCharCode(raw[i]);
+  const fm=txt.match(/\/([^\s\/]+)\s+[\d.]+\s+Tf/);
+  if(!fm) throw new Error('font not found');
+  const fname=fm[1];
+  const im=txt.match(/q[\s\S]{0,100}?\/\S+\s+Do\s*Q/);
+  const bt=txt.indexOf('BT');
+  const head=im?im[0]:(bt>=0?txt.slice(0,bt):txt);
+  let out=head+'\n', expected='';
+  for(const line of getLines(data)){
+    const groups=groupLine(line); if(!groups.length) continue;
+    const lb=line.bbox; if(!lb) continue;
+    const fs=(lb.y1-lb.y0)*ky; if(fs<1) continue;
+    const base=ph-lb.y1*ky+0.12*fs;
+    groups.forEach((g,gi)=>{
+      const vis=g.text.length;
+      const widthPt=(g.x1-g.x0)*kx;
+      let tz=100*widthPt/(vis*0.5*fs); tz=Math.max(10,Math.min(2000,tz));
+      const str=g.text+(gi<groups.length-1?' ':'');
+      out+='BT /'+fname+' '+fs.toFixed(2)+' Tf 3 Tr '+tz.toFixed(1)+' Tz 1 0 0 1 '+(g.x0*kx).toFixed(2)+' '+base.toFixed(2)+' Tm <'+hex16(str)+'> Tj ET\n';
+      expected+=g.text;
+    });
+  }
+  if(!expected) return null;
+  const u8=new Uint8Array(out.length);
+  for(let i=0;i<out.length;i++) u8[i]=out.charCodeAt(i)&255;
+  const ns=ctx.flateStream(u8);
+  page.node.set(PDFLib.PDFName.of('Contents'),ctx.register(ns));
+  const bytes=await doc.save();
+  return {bytes,expected};
+}
+
+// 새로 만든 글자층에서 글자가 제대로 읽히는지 확인(처음 한 번만)
+async function verifyLayer(bytes,expected){
+  try{
+    const doc=await pdfjsLib.getDocument({data:bytes.slice()}).promise;
+    const pg=await doc.getPage(1);
+    const tc=await pg.getTextContent();
+    const got=tc.items.map(i=>i.str).join('').replace(/\s+/g,'');
+    const exp=expected.replace(/\s+/g,'');
+    return got.length>0 && got.includes(exp.slice(0,Math.min(25,exp.length)));
+  }catch(e){ console.warn(e); return false; }
+}
+
+$('stop').onclick=()=>{stopFlag=true;$('stop').textContent='멈추는 중…'};
+
+$('start').onclick=async()=>{
+  if(running||!files.length)return;
+  running=true;stopFlag=false;layerOK=null;
+  $('start').disabled=true;$('stop').style.display='block';$('stop').textContent='중지하고 지금까지 것 받기';
+  $('progress').style.display='block';$('log').innerHTML='';$('result').innerHTML='';
+
+  let zip=new JSZip(), inZip=0, partNo=0, done=0, scheduler=null;
+  const t0=Date.now();
+
+  async function closePart(){
+    if(inZip===0)return;
+    partNo++;
+    const blob=await zip.generateAsync({type:'blob',compression:'STORE'});
+    const a=document.createElement('a');
+    a.href=URL.createObjectURL(blob);
+    a.download='OCR결과_'+partNo+'.zip';
+    a.textContent='⬇️ 결과 받기 '+partNo+' (파일 '+inZip+'개)';
+    $('result').appendChild(a);
+    zip=new JSZip();inZip=0;
+  }
+
+  try{
+    const q=document.querySelector('input[name=q]:checked').value;
+    SCALE=(q==='fast')?2.6:3.5; DPI=Math.round(72*SCALE);
+    $('status').textContent='한글 인식 엔진을 준비하는 중… (처음엔 조금 걸려요)';
+    const isMobile=/iPhone|iPad|Android/i.test(navigator.userAgent);
+    const N=isMobile?2:Math.max(2,Math.min((navigator.hardwareConcurrency||4)-1,5));
+    scheduler=Tesseract.createScheduler();
+    let lastMsg='';
+    const workers=await Promise.all(Array.from({length:N},async()=>{
+      const w=await Tesseract.createWorker('kor',1,{logger:m=>{
+        if(m.status&&/load|initial/i.test(m.status)&&m.status!==lastMsg){lastMsg=m.status;$('status').textContent='엔진 준비 중: '+m.status+' '+Math.round((m.progress||0)*100)+'%'}
+      }});
+      await w.setParameters({preserve_interword_spaces:'1',user_defined_dpi:String(DPI)});
+      return w;
+    }));
+    workers.forEach(w=>scheduler.addWorker(w));
+    const BATCH=N*2;
+
+    for(let fi=0;fi<files.length&&!stopFlag;fi++){
+      const f=files[fi];
+      let pdfDoc;
+      try{pdfDoc=await pdfjsLib.getDocument({data:await f.arrayBuffer()}).promise}
+      catch(e){log('⚠️ 열 수 없음: '+f.name);continue}
+      const n=$('test').checked?Math.min(3,pdfDoc.numPages):pdfDoc.numPages, pagePdfs=[];
+
+      for(let start=1;start<=n&&!stopFlag;start+=BATCH){
+        const end=Math.min(n,start+BATCH-1);
+        $('status').innerHTML='<b>'+(fi+1)+' / '+files.length+'번째 파일</b> · '+f.name+'<br>'+start+'~'+end+' / '+n+' 쪽 읽는 중… ('+N+'개 동시 작업)<br><small>경과 시간 '+fmt((Date.now()-t0)/1000)+'</small>';
+        $('b1').style.width=(((fi+(start-1)/n)/files.length)*100)+'%';
+
+        // 쪽 그리기(순서대로) → 인식은 여러 개 동시에
+        const jobs=[], dims=[];
+        for(let p=start;p<=end;p++){
+          const page=await pdfDoc.getPage(p);
+          const vp=page.getViewport({scale:SCALE});
+          const canvas=document.createElement('canvas');
+          canvas.width=Math.round(vp.width);canvas.height=Math.round(vp.height);
+          const ctx=canvas.getContext('2d',{willReadFrequently:true});
+          ctx.fillStyle='#fff';ctx.fillRect(0,0,canvas.width,canvas.height);
+          await page.render({canvasContext:ctx,viewport:vp}).promise;
+          keepBlackOnly(canvas);
+          page.cleanup();
+          dims.push({w:canvas.width,h:canvas.height});
+          jobs.push(scheduler.addJob('recognize',canvas,{},{pdf:true,blocks:true}));
+        }
+        const results=await Promise.all(jobs);
+        for(let ri=0;ri<results.length;ri++){
+          const r=results[ri];
+          let bytes=new Uint8Array(r.data.pdf);
+          if(layerOK!==false){
+            try{
+              const nb=await rebuildTextLayer(bytes,r.data,dims[ri]);
+              if(nb){
+                if(layerOK===null && nb.expected.length>=10){
+                  layerOK=await verifyLayer(nb.bytes,nb.expected);
+                  log(layerOK?'✔ 띄어쓰기 보정을 적용해요':'ℹ️ 띄어쓰기 보정을 쓸 수 없어 기본 방식으로 만들어요');
+                }
+                if(layerOK!==false) bytes=nb.bytes;
+              }
+            }catch(e){ console.warn(e); if(layerOK===null){ layerOK=false; log('ℹ️ 띄어쓰기 보정을 쓸 수 없어 기본 방식으로 만들어요'); } }
+          }
+          pagePdfs.push(bytes);
+        }
+      }
+
+      if(pagePdfs.length){
+        // 쪽별 PDF를 하나로 합치기
+        const out=await PDFLib.PDFDocument.create();
+        for(const bytes of pagePdfs){
+          const src=await PDFLib.PDFDocument.load(bytes);
+          const pgs=await out.copyPages(src,src.getPageIndices());
+          pgs.forEach(pg=>out.addPage(pg));
+        }
+        const merged=await out.save();
+        zip.file(f.name.replace(/\.pdf$/i,'')+'_OCR.pdf',merged);
+        inZip++;done++;
+        log('✅ '+f.name+(stopFlag?' (일부만)':''));
+        if(inZip>=PART_SIZE) await closePart();
+      }
+    }
+    await closePart();
+    $('b1').style.width='100%';
+    $('status').textContent=(done===0?'만들어진 파일이 없어요.':(stopFlag?'중지됨 — ':'완료! ')+done+'개 파일 · '+fmt((Date.now()-t0)/1000)+' 걸렸어요. 아래 초록 버튼으로 받으세요.');
+  }catch(e){
+    console.error(e);
+    try{await closePart()}catch(_){}
+    $('status').textContent='문제가 생겼어요: '+errText(e)+' (인터넷 연결을 확인하고 다시 시도해 주세요. 그때까지 만든 건 아래에서 받을 수 있어요.)';
+  }
+  try{if(scheduler)await scheduler.terminate()}catch(_){}
+  running=false;stopFlag=false;$('start').disabled=false;$('stop').style.display='none';
+};
+</script>
+</body>
+</html>
